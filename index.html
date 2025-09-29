@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover" />
+  <title>휴대폰 카메라 순간속도 측정기</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans KR", sans-serif; margin:0; padding:0; display:flex; flex-direction:column; height:100vh; }
+    #top { padding:8px; background:#111; color:#fff; display:flex; gap:8px; align-items:center; }
+    #controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    button, input { font-size:16px; padding:8px; }
+    #container { position:relative; flex:1; background:#000; display:flex; align-items:center; justify-content:center; }
+    video, canvas { max-width:100%; max-height:100%; width:100%; height:100%; object-fit:cover; }
+    #overlay { position:absolute; inset:0; touch-action:none; }
+    #status { padding:8px; background:rgba(0,0,0,0.5); color:#fff; position:absolute; left:8px; top:8px; border-radius:6px; }
+    #readout { padding:8px; background:#fff; color:#000; display:flex; gap:12px; align-items:center; }
+    .metric { min-width:130px; }
+    small { color:#666; display:block; }
+    #footer { padding:6px; font-size:12px; color:#444; background:#f7f7f7; text-align:center; }
+  </style>
+  <!-- TensorFlow.js & pose-detection model -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.12.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@0.0.8/dist/pose-detection.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@0.0.8/dist/movenet_bundle.min.js"></script>
+</head>
+<body>
+  <div id="top">
+    <div style="font-weight:700">순간속도 측정기</div>
+    <div id="controls">
+      <button id="btnScale">스케일 설정 (두 점 선택)</button>
+      <input id="scaleMeters" type="number" step="0.01" placeholder="선택한 두 점의 실제 거리(m)" style="width:220px" />
+      <button id="btnStart">측정 시작</button>
+      <button id="btnStop" disabled>중지</button>
+      <select id="pointSelect" title="추적 지점">
+        <option value="midHip">엉덩이(중간)</option>
+        <option value="nose">머리(코)</option>
+        <option value="midShoulder">어깨(중간)</option>
+      </select>
+    </div>
+  </div>
+
+  <div id="container">
+    <video id="video" playsinline></video>
+    <canvas id="overlay"></canvas>
+    <div id="status">카메라 대기중…</div>
+    <div id="readout" style="position:absolute; right:8px; top:8px; border-radius:8px;">
+      <div class="metric"><strong id="speedMS">0.00</strong> <div><small>m/s</small></div></div>
+      <div class="metric"><strong id="speedKPH">0.00</strong> <div><small>km/h</small></div></div>
+      <div class="metric"><strong id="distance">0.00</strong> <div><small>m (누적변위)</small></div></div>
+    </div>
+  </div>
+
+  <div id="footer">
+    사용 전 팁: 평평한 바닥의 두 점을 이용해 스케일을 정확히 입력하세요. 후면 카메라 권장. 보정이 부정확하면 속도 오차가 큽니다.
+  </div>
+
+<script>
+(async () => {
+  const video = document.getElementById('video');
+  const overlay = document.getElementById('overlay');
+  const ctx = overlay.getContext('2d');
+  const status = document.getElementById('status');
+  const btnScale = document.getElementById('btnScale');
+  const btnStart = document.getElementById('btnStart');
+  const btnStop = document.getElementById('btnStop');
+  const scaleMetersInput = document.getElementById('scaleMeters');
+  const speedMSel = document.getElementById('speedMS');
+  const speedKPH = document.getElementById('speedKPH');
+  const distanceEl = document.getElementById('distance');
+  const pointSelect = document.getElementById('pointSelect');
+
+  let detector = null;
+  let running = false;
+  let scale = null;
+  let clickPts = [];
+  let lastPos = null;
+  let lastTime = null;
+  let totalDisp = 0;
+  let smoothWindow = [];
+  const SMOOTH_N = 5;
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio:false });
+    video.srcObject = stream;
+    await video.play();
+    status.textContent = '카메라 실행중';
+  } catch (e) {
+    status.textContent = '카메라 접근 실패: ' + e.message;
+    console.error(e);
+    return;
+  }
+
+  function resizeCanvas() {
+    overlay.width = video.videoWidth;
+    overlay.height = video.videoHeight;
+    overlay.style.width = overlay.width + 'px';
+    overlay.style.height = overlay.height + 'px';
+  }
+  video.addEventListener('loadeddata', resizeCanvas);
+  window.addEventListener('resize', resizeCanvas);
+
+  btnScale.addEventListener('click', () => {
+    clickPts = [];
+    status.textContent = '캔버스에서 두 점을 선택하세요 (터치 또는 클릭)';
+  });
+
+  overlay.addEventListener('pointerdown', (ev) => {
+    if (status.textContent.startsWith('캔버스에서 두 점')) {
+      const rect = overlay.getBoundingClientRect();
+      const x = (ev.clientX - rect.left) * (overlay.width / rect.width);
+      const y = (ev.clientY - rect.top) * (overlay.height / rect.height);
+      clickPts.push({x,y});
+      if (clickPts.length === 2) {
+        drawTemporary();
+        status.textContent = '두 점 선택 완료: 실제 거리(m)를 입력하고 엔터 또는 입력창 밖 클릭';
+        scaleMetersInput.focus();
+      } else {
+        status.textContent = '첫 점 선택됨. 두 번째 점을 선택하세요.';
+      }
+    }
+  });
+
+  scaleMetersInput.addEventListener('change', () => {
+    const val = parseFloat(scaleMetersInput.value);
+    if (!isNaN(val) && val > 0 && clickPts.length === 2) {
+      const dx = clickPts[0].x - clickPts[1].x;
+      const dy = clickPts[0].y - clickPts[1].y;
+      const pixelDist = Math.hypot(dx,dy);
+      scale = val / pixelDist;
+      status.textContent = `스케일 설정 완료: ${scale.toFixed(6)} m/px`;
+      drawTemporary(true);
+    } else {
+      status.textContent = '유효한 거리(m)를 입력하세요.';
+    }
+  });
+
+  function drawTemporary(showScale=false) {
+    ctx.clearRect(0,0,overlay.width,overlay.height);
+    if (clickPts.length >= 1) {
+      ctx.fillStyle='red';
+      ctx.beginPath(); ctx.arc(clickPts[0].x, clickPts[0].y, 8,0,Math.PI*2); ctx.fill();
+    }
+    if (clickPts.length >= 2) {
+      ctx.fillStyle='red';
+      ctx.beginPath(); ctx.arc(clickPts[1].x, clickPts[1].y, 8,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle='red';
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(clickPts[0].x, clickPts[0].y); ctx.lineTo(clickPts[1].x, clickPts[1].y); ctx.stroke();
+      if (showScale && scale) {
+        const dx = clickPts[0].x - clickPts[1].x;
+        const dy = clickPts[0].y - clickPts[1].y;
+        const px = Math.hypot(dx,dy);
+        ctx.fillStyle='white';
+        ctx.font = '18px sans-serif';
+        ctx.fillText(`${(px*scale).toFixed(2)} m`, (clickPts[0].x+clickPts[1].x)/2, (clickPts[0].y+clickPts[1].y)/2 - 10);
+      }
+    }
+  }
+
+  status.textContent = '포즈 모델 로드중… (잠시 기다려주세요)';
+  try {
+    const detectorConfig = { modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING };
+    detector = await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet, detectorConfig);
+    status.textContent = '모델 준비됨. 스케일 설정 후 측정 시작.';
+  } catch (e) {
+    status.textContent = '모델 로드 실패: ' + e.message;
+    console.error(e);
+    return;
+  }
+
+  btnStart.addEventListener('click', () => {
+    if (!scale) {
+      status.textContent = '먼저 스케일을 설정하세요.';
+      return;
+    }
+    running = true;
+    btnStart.disabled = true;
+    btnStop.disabled = false;
+    status.textContent = '측정중…';
+    lastPos = null; lastTime = null; totalDisp = 0; smoothWindow = [];
+    runLoop();
+  });
+
+  btnStop.addEventListener('click', () => {
+    running = false;
+    btnStart.disabled = false;
+    btnStop.disabled = true;
+    status.textContent = '측정 중지';
+  });
+
+  function getTrackedPoint(keypoints) {
+    const sel = pointSelect.value;
+    function find(name){ return keypoints.find(k=>k.name===name) || {x:0,y:0,score:0}; }
+    if (sel === 'nose') {
+      return find('nose');
+    } else if (sel === 'midHip') {
+      const l = find('left_hip'); const r = find('right_hip');
+      return { x: (l.x + r.x)/2, y: (l.y + r.y)/2, score: (l.score + r.score)/2 };
+    } else if (sel === 'midShoulder') {
+      const l = find('left_shoulder'); const r = find('right_shoulder');
+      return { x: (l.x + r.x)/2, y: (l.y + r.y)/2, score: (l.score + r.score)/2 };
+    }
+    return find('nose');
+  }
+
+  async function runLoop() {
+    if (!running) return;
+    if (video.readyState < 2) {
+      requestAnimationFrame(runLoop);
+      return;
+    }
+
+    let poses = [];
+    try {
+      poses = await detector.estimatePoses(video, {flipHorizontal:false});
+    } catch (e) {
+      console.error('detect error', e);
+    }
+
+    ctx.clearRect(0,0,overlay.width,overlay.height);
+    if (poses && poses.length>0) {
+      const p = poses[0];
+      p.keypoints.forEach(k => {
+        if (k.score > 0.3) {
+          ctx.fillStyle = 'lime';
+          ctx.beginPath(); ctx.arc(k.x, k.y, 4,0,Math.PI*2); ctx.fill();
+        }
+      });
+
+      const tracked = getTrackedPoint(p.keypoints);
+      if (tracked && tracked.score > 0.2) {
+        ctx.fillStyle='yellow';
+        ctx.beginPath(); ctx.arc(tracked.x, tracked.y, 10,0,Math.PI*2); ctx.fill();
+
+        const now = performance.now();
+        if (lastPos && lastTime) {
+          const dx = (tracked.x - lastPos.x);
+          const dy = (tracked.y - lastPos.y);
+          const pixelDist = Math.hypot(dx,dy);
+          const meters = pixelDist * scale;
+          const dt = (now - lastTime)/1000;
+          if (dt > 0) {
+            const instSpeed = meters / dt;
+            smoothWindow.push(instSpeed);
+            if (smoothWindow.length > SMOOTH_N) smoothWindow.shift();
+            const smooth = smoothWindow.reduce((a,b)=>a+b,0)/smoothWindow.length;
+
+            speedMSel.textContent = smooth.toFixed(2);
+            speedKPH.textContent = (smooth * 3.6).toFixed(2);
+            totalDisp += meters;
+            distanceEl.textContent = totalDisp.toFixed(2);
+          }
+        }
+        lastPos = {x: tracked.x, y: tracked.y};
+        lastTime = performance.now();
+      }
+    }
+
+    requestAnimationFrame(runLoop);
+  }
+
+  function drawLoop() {
+    if (clickPts.length>0) drawTemporary(scale?true:false);
+    requestAnimationFrame(drawLoop);
+  }
+  drawLoop();
+
+})();
+</script>
+</body>
+</html>
